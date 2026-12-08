@@ -13,6 +13,8 @@ Window {
     color: "black"
     title: "USCL"
 
+    ThemePalette { id: themePalette; theme: root.activeTheme }
+
     readonly property bool xboxPad: gamepad.name.indexOf("Xbox") >= 0
 
     // PS3 month colours (kodi-xmb gen_skin.py), Jan..Dec, then Black; they multiply bg_base.png
@@ -26,9 +28,14 @@ Window {
 
     Settings {
         id: prefs
+        objectName: "preferences"
+        property string theme: "ps3"
+        property string pinnedGames: "[]"
+        property string librarySort: "library"
         property int bgColor: 0          // 0 automatic (month), 1..13 fixed
         property bool nightShade: true
         property bool sounds: true
+        property int menuVolume: 100
         property bool setupDone: false
         property int xmbColumn: 3 // Games
         property bool clock24: false
@@ -40,6 +47,11 @@ Window {
         property bool autoUpdate: true
         property bool testingUpdates: true   // pre-releases too (USCL is in testing)
     }
+
+    readonly property var themeChoices: [["PlayStation 3 (XMB)", "ps3"], ["PlayStation 4", "ps4"],
+        ["Xbox 360 Classic", "x360classic"], ["Xbox 360 (2012)", "x360"], ["Xbox One", "xboxone"],
+        ["PlayStation 5", "ps5"], ["Nintendo Switch", "switch"], ["Nintendo Switch 2", "switch2"]]
+    readonly property string activeTheme: themeChoices.some(function(t) { return t[1] === prefs.theme }) ? prefs.theme : "ps3"
 
     // re-read RPCS3's config after a change (the rows read it through this)
     property int cfgTick: 0
@@ -89,7 +101,7 @@ Window {
                                     { title: qsTr("Keep Running"), action: resumeGame }] })
             return
         }
-        if (g.console === "Wii" || g.console === "WiiU" || g.console === "3DS" || g.console === "Xbox360") { launchGame(g); return }   // emulator games: no PS3 firmware / RPCN
+        if (emuConsoles.indexOf(g.console) >= 0) { launchGame(g); return }   // emulator games: no PS3 firmware / RPCN
         if (!ps4 && g.console !== "Switch" && !system.firmwareInstalled) {
             sound("error")
             dialog.show(qsTr("System Update"), qsTr("Games need the PS3 system software. Install it now?"),
@@ -104,6 +116,14 @@ Window {
                     dialog.show(qsTr("Online Session"), qsTr("This session is for %1. Leave it before starting a different game.").arg(gameTitle(host[0]))); return
                 }
                 dialog.confirm(qsTr("Online Session"), qsTr("The host is playing %1, not this game. Start it anyway?").arg(gameTitle(host[0])), function() { startGame(g) })
+                return
+            }
+            if (g.console === "Switch" && host[1] && games.gameHash(g.path, g.serial) !== host[1]) {
+                // the update and DLC Eden has installed (SwitchContent); the host's come as words after the build
+                sound("error")
+                dialog.show(qsTr("Online Session"), qsTr("Your %1 doesn't have the same update and DLC as the host's.\n\nHost: %2\nYou: %3\n\nInstall the same ones in Controllers, Updates and DLC (Eden: File → Install Files to NAND), then start the game again.")
+                            .arg(g.title).arg(host.slice(2).join(" ") || qsTr("unknown")).arg(games.switchContent(g.path, g.serial)),
+                            { buttons: [{ title: qsTr("Controllers, Updates and DLC"), action: launcher.openSwitchSettings }, { title: qsTr("OK") }] })
                 return
             }
             if (g.console !== "Switch" && host[1] && games.gameHash(g.path, g.serial) !== host[1]) {
@@ -129,18 +149,34 @@ Window {
         launchGame(g)
     }
     function launchGame(g) {
+        // Switch keys or system software missing or too old: look on the PC once more (an SD card plugged in since,
+        // a new download) and start the game when that's done; the error only shows if nothing usable turned up
+        if (g.console === "Switch" && switchKeysTried !== g.serial && launcher.switchFilesMissing(g.path)) {
+            switchKeysTried = g.serial
+            switchKeysGame = g
+            notice.show(qsTr("Looking for your Switch keys..."), ic("cat_switch"))
+            games.setupSwitchFiles()
+            return
+        }
+        switchKeysTried = ""
+        launcher.setLoadingTheme(activeTheme, themePalette.background, themePalette.text, themePalette.accent, themePalette.panel)
         if (prefs.autoControllers) launcher.prepareInput(gamepad.names, g.console)   // every console: pads -> players 1, 2...
-        if (g.console === "Wii" || g.console === "WiiU" || g.console === "3DS" || g.console === "Xbox360") {   // Wii -> Dolphin, 3DS -> Azahar
+        if (emuConsoles.indexOf(g.console) >= 0) {   // Wii -> Dolphin, 3DS -> Azahar
             // in a session: our Dolphin hosts or joins NetPlay (Wii), our Azahar joins the room (3DS), over the tunnel
-            var netplay = g.console !== "Wii" && g.console !== "3DS" ? "" : online.state === "hosting" ? "host" : online.state === "joined" ? "join" : ""
-            if (launcher.startEmu(g.path, g.title, g.console, netplay, system.onlineName || online.steamName, online.players.length)) runningGame = g
+            var netplay = ["Wii", "GameCube", "3DS"].indexOf(g.console) < 0 ? "" : online.state === "hosting" ? "host" : online.state === "joined" ? "join" : ""
+            if (launcher.startEmu(g.path, g.title, g.console, netplay, system.onlineName || online.steamName, online.players.length)) gameStarted(g)
             return
         }
         if (!games.isPs4Serial(g.serial) && g.console !== "Switch") {
             if (prefs.autoScale) system.setRpcs3Value("Video", "Resolution Scale", String(autoScaleValue))
+            system.setRpcs3Value("Miscellaneous", "Show trophy popups", "false")   // USCL shows them in the theme's style
         }
         // shortcut: a game started before the session runs as it started (patches on); restart it to play online
-        if (launcher.startGame(g.path, g.title, online.state !== "off" && !updateNeeded(g), g.console, system.onlineName || online.steamName)) runningGame = g
+        if (launcher.startGame(g.path, g.title, online.state !== "off" && !updateNeeded(g), g.console, system.onlineName || online.steamName)) gameStarted(g)
+    }
+    function gameStarted(g) {
+        runningGame = g
+        profile.gameStarted(g, online.state === "hosting" || online.state === "joined")   // play time and trophies
     }
     // USCL goes online only on a game's newest update, so everyone in a session runs the same game code
     function updateNeeded(g) { return (g.console || "PS3") === "PS3" ? gameUpdates.requiredVersion(g.serial, g.version) : "" }
@@ -255,6 +291,70 @@ Window {
         ], 0)
     }
 
+    // ---------------------------------------------------------------- profiles, play time and trophies (profile.cpp)
+    function playTime(seconds) {
+        var h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60)
+        return h ? qsTr("%1 h %2 min").arg(h).arg(m) : qsTr("%1 min").arg(m)
+    }
+    function dayText(secs) { return secs ? Qt.formatDate(new Date(secs * 1000), prefs.dateFormat) : "" }
+    function cupIcon(grade) { return "qrc:/qt/qml/Uscl/xmb/trophies/" + (grade || "bronze") + ".png" }
+    function gradeLabel(grade) { return ({ bronze: qsTr("Bronze"), silver: qsTr("Silver"), gold: qsTr("Gold"), platinum: qsTr("Platinum") })[grade] || grade }
+    function trophyCounts(p) {
+        return qsTr("Platinum %1  ·  Gold %2  ·  Silver %3  ·  Bronze %4").arg(p.platinum || 0).arg(p.gold || 0).arg(p.silver || 0).arg(p.bronze || 0)
+    }
+    function findGame(serial) {
+        for (var i = 0; i < games.count; i++) if (games.get(i).serial === serial) return games.get(i)
+        return null
+    }
+    function profileGameIcon(g) {
+        var own = findGame(g.serial)
+        return own && own.icon || ic((consoleMeta[g.console] || [g.console, "cat_game"])[1])
+    }
+    // the profile card (ProfileCard.qml): USCL and Steam tabs; the Steam profile is fetched for it
+    function showProfile(person, tab) {
+        online.loadSteamProfile(person.id)
+        profileCard.show(person, tab)
+    }
+    function myPerson() {
+        return { id: online.steamId, name: system.onlineName || online.steamName, avatar: avatarUrl(prefs.avatar), me: true, state: "online",
+                 status: launcher.running && runningGame ? qsTr("Playing %1").arg(runningGame.title) : qsTr("Online in USCL") }
+    }
+    function trophyGamesPage() {
+        var list = profile.summary.games || []
+        if (!list.length) return [{ title: qsTr("No Trophies Yet"), help: qsTr("Play a game from USCL to start earning them"), disabled: true }]
+        return list.map(function(g) {
+            return { title: g.title, icon: profileGameIcon(g), value: g.total ? Math.round(100 * g.earned / g.total) + "%" : "",
+                     help: g.total ? qsTr("Trophies %1 / %2").arg(g.earned).arg(g.total) : qsTr("No trophies found yet"), action: function() { openTrophies(g) } }
+        })
+    }
+    function openTrophies(g) {
+        var game = findGame(g.serial) || g
+        openPage(function() { return trophyListPage(game) }, profileGameIcon(g), 0, null, g.title)
+    }
+    function trophyListPage(g) {
+        var list = profile.trophies(g)
+        if (!list.length)
+            return [{ title: qsTr("No Trophies Found"), disabled: true,
+                      help: qsTr("PS3 and PS4 trophies appear once the game has started; other consoles earn USCL trophies by playing") }]
+        var s = profile.gameSummary(g)
+        var rows = [{ title: qsTr("Progress"), icon: cupIcon(s.platinum ? "platinum" : "gold"), value: Math.round(100 * s.earned / s.total) + "%",
+                      help: qsTr("%1 of %2 earned  ·  ").arg(s.earned).arg(s.total) + trophyCounts(s) }]
+        list.forEach(function(t) {
+            rows.push({ title: t.name, icon: t.icon || cupIcon(t.grade), disabled: !t.unlocked,
+                        value: t.unlocked ? dayText(t.time) || qsTr("Earned") : gradeLabel(t.grade),
+                        help: gradeLabel(t.grade) + (t.detail ? "  ·  " + t.detail : "") })
+        })
+        return rows
+    }
+    // ✕ or △ on a friend: what the PS3's friend menu offers, as far as USCL and Steam go
+    function friendOptions(person) {
+        var o = []
+        if (person.session) o.push({ title: qsTr("Join Session"), action: function() { needsName(function() { online.join(person.session) }) } })
+        o.push({ title: qsTr("View USCL Profile"), action: function() { showProfile(person, "uscl") } },
+               { title: qsTr("View Steam Profile"), action: function() { showProfile(person, "steam") } })
+        return o
+    }
+
     // ---------------------------------------------------------------- game updates (Sony's patches)
     property var updatePick: ({})     // serial -> true: games picked on the Game Updates page
     function checkGameUpdates() {
@@ -334,7 +434,11 @@ Window {
     }
     readonly property int autoScaleValue: system.recommendedScale(Screen.height * Screen.devicePixelRatio)
     function gameInfo(g) {
-        return qsTr("%1\n\nSerial: %2      Console: %3\n%4").arg(g.title).arg(g.serial).arg(g.console).arg(g.path)
+        var info = qsTr("%1\n\nSerial: %2      Console: %3\n%4").arg(g.title).arg(g.serial).arg(g.console).arg(g.path)
+        if (g.console === "Switch") info += "\n" + qsTr("Installed: %1").arg(games.switchContent(g.path, g.serial))
+        var cap = online.capability(g.serial)
+        info += "\n\n" + cap.label + ": " + cap.detail
+        return info
     }
 
     function typeName(after) {
@@ -420,9 +524,12 @@ Window {
         }
     }
     function guide() {
-        dialog.show(qsTr("User's Guide"), xboxPad
+        var navigationHelp = activeTheme === "ps3" ? "" : qsTr("\nHome screen: Home opens quick access. L1 / R1 changes Xbox tabs or focuses system shortcuts. On Xbox 360 Classic, left / right changes blades and up / down selects items. Library: Up from the first row focuses Sort; Left from the first column focuses console filters and library tools. Sorting keeps the same game selected. Mouse: click to focus, click again to open; right-click for options.")
+        // the theme's own buttons (an Xbox pad always gets Xbox names)
+        var nintendoText = function(t) { return t.replace(/✕/g, "A").replace(/○/g, "B").replace(/△/g, "+").replace(/L1 \/ R1/g, "L / R").replace(/PS button/g, "HOME button") }
+        dialog.show(qsTr("User's Guide"), (xboxPad || themePalette.xbox
             ? qsTr("D-pad or left stick: move     A: select     B: back     Y: options\nLB / RB: jump through long lists\nGuide button in a game: back here while the game keeps running. To close it: Y on the game → Close Game.\nOnline: start a game and it goes online by itself; friends join you from Friends.")
-            : qsTr("D-pad or left stick: move     ✕: select     ○: back     △: options\nL1 / R1: jump through long lists\nPS button in a game: back here while the game keeps running. To close it: △ on the game → Close Game.\nOnline: start a game and it goes online by itself; friends join you from Friends."))
+            : (themePalette.nintendo ? nintendoText : function(t) { return t })(qsTr("D-pad or left stick: move     ✕: select     ○: back     △: options\nL1 / R1: jump through long lists\nPS button in a game: back here while the game keeps running. To close it: △ on the game → Close Game.\nOnline: start a game and it goes online by itself; friends join you from Friends."))) + navigationHelp)
     }
 
     // ---------------------------------------------------------------- USCL updates (like RPCS3's updater: ask, download, restart)
@@ -447,7 +554,10 @@ Window {
     function offerUpdate() {
         offeredVersion = updater.latest
         sound("notify")
-        var notes = updater.notes ? "\n\n" + updater.notes.split("\n").slice(0, 6).join("\n") : ""
+        // the release notes' first paragraph as plain text, short enough to fit above the buttons
+        var summary = (updater.notes || "").split(/\n\s*\n/)[0].replace(/[*_`#>]/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").trim()
+        if (summary.length > 220) summary = summary.substring(0, 217).replace(/\s+\S*$/, "") + "..."
+        var notes = summary ? "\n\n" + summary : ""
         dialog.show(qsTr("USCL Update"), qsTr("Version %1 is available. You have %2.").arg(updater.latest).arg(system.version) + notes,
                     { buttons: [{ title: qsTr("Update Now"), action: startUpdate }, { title: qsTr("Later") }] })
     }
@@ -484,7 +594,7 @@ Window {
     // a row whose value comes from a list of choices; get/set read and write the stored value
     function choiceRow(title, help, choices, get, set, icon) {
         var v = get()
-        var label = v
+        var label = v === "" || v === undefined ? qsTr("Default") : v   // RPCS3 writes its settings file on first run
         for (var i = 0; i < choices.length; i++) if (String(choices[i][1]) === String(v)) label = choices[i][0]
         return { title: title, value: label, help: help, icon: icon, choices: true, action: function() {
             options.show(choices.map(function(c) {
@@ -545,25 +655,25 @@ Window {
             rpcs3Row("Audio", "Renderer", qsTr("Audio Output"), qsTr("The sound system games play through."),
                      Qt.platform.os === "windows" ? [["XAudio2", "XAudio2"], ["Cubeb", "Cubeb"], ["FAudio", "FAudio"]] : [["Cubeb", "Cubeb"], ["FAudio", "FAudio"]]),
             prefRow("sounds", qsTr("Menu Sounds"), qsTr("Sounds when you move through the menus."), [[qsTr("On"), true], [qsTr("Off"), false]]),
+            prefRow("menuVolume", qsTr("Menu Sound Volume"), qsTr("Volume of theme effects and startup, independent of game volume."),
+                    [["100%", 100], ["75%", 75], ["50%", 50], ["25%", 25], [qsTr("Mute"), 0]]),
             allSettingsRow()
         ]
     }
     function themeSettingsPage() {
         var colors = [[qsTr("Automatic (changes every month)"), 0]].concat(colorNames.map(function(n, i) { return [n, i + 1] }))
         return [
-            { title: qsTr("Theme"), value: "PlayStation 3 (XMB)", help: qsTr("More console looks (PS4, Xbox 360) are coming."), choices: true,
-              action: function() { options.show([{ title: "PlayStation 3 (XMB)", checked: true }, { title: "PlayStation 4", disabled: true },
-                                                 { title: "Xbox 360 Classic", disabled: true }, { title: "Xbox 360 (2012)", disabled: true }]) } },
-            prefRow("bgColor", qsTr("Background Color"), qsTr("Automatic follows the month, like the PS3."), colors),
+            choiceRow(qsTr("Theme"), qsTr("All themes share your games, friends, settings and updates."), themeChoices, function() { return activeTheme }, function(value) { prefs.theme = value }),
+            activeTheme === "ps3" ? prefRow("bgColor", qsTr("Background Color"), qsTr("Automatic follows the month, like the PS3."), colors) : null,
             prefRow("bootScreen", qsTr("Boot Screen"), qsTr("The USCL logo and health warning when USCL starts (✕ skips it)."), [[qsTr("On"), true], [qsTr("Off"), false]]),
-            prefRow("nightShade", qsTr("Darker at Night"), qsTr("The background dims in the evening and at night."), [[qsTr("On"), true], [qsTr("Off"), false]])
-        ]
+            activeTheme === "ps3" ? prefRow("nightShade", qsTr("Darker at Night"), qsTr("The background dims in the evening and at night."), [[qsTr("On"), true], [qsTr("Off"), false]]) : null
+        ].filter(Boolean)
     }
     function dateTimePage() {
         return [
             prefRow("clock24", qsTr("Time Format"), qsTr("How the clock shows the time."), [[qsTr("12-Hour Clock"), false], [qsTr("24-Hour Clock"), true]]),
-            prefRow("dateFormat", qsTr("Date Format"), qsTr("How the date is shown."), [["MM/DD/YY", "MM/dd/yy"], ["DD/MM/YY", "dd/MM/yy"], ["YY/MM/DD", "yy/MM/dd"]])
-        ]
+            activeTheme === "ps3" ? prefRow("dateFormat", qsTr("Date Format"), qsTr("How the date is shown."), [["MM/DD/YY", "MM/dd/yy"], ["DD/MM/YY", "dd/MM/yy"], ["YY/MM/DD", "yy/MM/dd"]]) : null
+        ].filter(Boolean)
     }
     function accessoryPage() {
         return [
@@ -590,7 +700,7 @@ Window {
             { title: qsTr("Run Setup Again"), help: qsTr("Online ID, system software and games"), action: function() { setup.start() } },
             { title: qsTr("Restore Default Settings"), help: qsTr("Menu settings back to how they started (games and online ID stay)"),
               action: function() { dialog.confirm(qsTr("Restore Default Settings"), qsTr("Restore the menu settings to their defaults?"), function() {
-                  prefs.bgColor = 0; prefs.nightShade = true; prefs.sounds = true; prefs.clock24 = false; prefs.dateFormat = "MM/dd/yy"
+                  page.setSort("library"); prefs.pinnedGames = "[]"; prefs.theme = "ps3"; prefs.bgColor = 0; prefs.nightShade = true; prefs.sounds = true; prefs.menuVolume = 100; prefs.clock24 = false; prefs.dateFormat = "MM/dd/yy"
                   notice.show(qsTr("Settings restored"), ic("it_system"))
               }) } },
             allSettingsRow()
@@ -601,6 +711,24 @@ Window {
         if (problem) dialog.show(qsTr("Switch Emulation"), problem)
         else notice.show(qsTr("Saved"), ic("it_games"))
     }
+    // Eden's / Eglantine's load errors (core/loader/loader.cpp) about keys or system software, in plain words
+    function switchFailure(details) {
+        var have = launcher.switchFiles()
+        var keys = have.master >= 0 ? qsTr("Your console keys go up to master key %1.").arg(("0" + have.master.toString(16)).slice(-2)) : ""
+        if (/titlekey/i.test(details))
+            return qsTr("This game needs its title key. Put title.keys from your Switch (or the one that came with the game) on this PC: USCL picks it up when it starts, or use Settings → Switch Emulation → Find Keys and System Software.")
+        if (/key area key|crypto revision|NCA Header key|keyfile could not be found|Key Generation Source/i.test(details))
+            return qsTr("The emulator couldn't decrypt this game: it needs newer console keys than the ones installed. %1 Dump prod.keys from a Switch updated to the newest system software and put it on this PC.").arg(keys)
+        if (/firmware|system archive|SystemArchive/i.test(details))
+            return qsTr("This game needs Switch system software that isn't installed (%1). Put a newer firmware folder or .zip on this PC and use Find Keys and System Software in Settings → Switch Emulation.")
+                .arg(have.version || qsTr("none installed"))
+        return ""
+    }
+    function switchFilesText() {
+        var have = launcher.switchFiles()
+        if (have.master < 0) return qsTr("No keys")
+        return qsTr("Keys %1").arg(("0" + have.master.toString(16)).slice(-2)) + (have.version ? " · " + have.version : have.firmware ? qsTr(" · system software") : "")
+    }
     function switchSettingsPage() {
         cfgTick;
         return [
@@ -609,8 +737,11 @@ Window {
             { title: qsTr("Use Alternative CLI Emulator"), help: qsTr("Advanced: select an eden-cli build with multiplayer support"), action: function() { switchToolDialog.kind = "CORE"; switchToolDialog.open() } },
             { title: qsTr("Choose Switch Settings App"), help: qsTr("Select eden"), action: function() { switchToolDialog.kind = "GUI"; switchToolDialog.open() } },
             { title: qsTr("Choose Switch Room Server"), help: qsTr("Select eden-room for hosting friends"), action: function() { switchToolDialog.kind = "ROOM"; switchToolDialog.open() } },
-            { title: qsTr("Import Console Keys"), help: qsTr("Choose prod.keys dumped from your Switch"), action: switchKeysDialog.open },
-            { title: qsTr("Import System Software"), help: qsTr("Some games require firmware. Choose your extracted Switch firmware folder."), action: switchFirmwareDialog.open },
+            { title: qsTr("Find Keys and System Software"), value: switchFilesText(),
+              help: qsTr("Looks on this PC (Downloads, Desktop, Documents, other Switch emulators) and installs newer ones. USCL also does this when it starts and after Add Games."),
+              action: function() { switchLookRequested = true; games.setupSwitchFiles(); notice.show(qsTr("Looking for Switch keys and system software..."), ic("cat_switch")) } },
+            { title: qsTr("Import Console Keys"), help: qsTr("Choose prod.keys dumped from your Switch (title.keys next to it comes too)"), action: switchKeysDialog.open },
+            { title: qsTr("Import System Software"), help: qsTr("Choose an extracted Switch firmware folder; a firmware .zip is found by the search above"), action: switchFirmwareDialog.open },
             { title: qsTr("Controllers, Updates and DLC"), help: qsTr("Configure controllers and install game updates in Eden"), action: launcher.openSwitchSettings },
             { title: qsTr("Test Switch Connection"), help: qsTr("Check the Switch core, console files, room port and Steam"), action: function() { testConnection("Switch") } },
             { title: qsTr("Playing with Friends"), action: function() {
@@ -657,7 +788,13 @@ Window {
             { title: qsTr("Picture"), value: (avatars.find(function(a) { return a[0] === prefs.avatar }) || ["", "USCL"])[1], help: qsTr("Shown in the clock box and on your profile"),
               icon: avatarUrl(prefs.avatar), choices: true,
               action: function() { options.show(avatars.map(function(a) { return { title: a[1], checked: a[0] === prefs.avatar, action: function() { prefs.avatar = a[0] } } })) } },
-            { title: qsTr("Steam Account"), value: online.steamName || qsTr("Not found"), help: qsTr("Sessions and invites use the Steam account signed in on this PC"), disabled: true }
+            { title: qsTr("View My Profile"), icon: avatarUrl(prefs.avatar), value: qsTr("%n trophies", "", profile.summary.earned || 0),
+              help: qsTr("What friends see: trophies, play time and your latest games"), action: function() { showProfile(myPerson(), "uscl") } },
+            { title: qsTr("Steam Account"), value: online.steamName || qsTr("Not found"), help: qsTr("Sessions and invites use this Steam account: ✕ for its Steam profile"),
+              icon: ic("it_person"), action: function() { showProfile(myPerson(), "steam") } },
+            { title: qsTr("Trophies"), icon: cupIcon("gold"), value: String(profile.summary.earned || 0), help: trophyCounts(profile.summary),
+              action: function() { openPage(trophyGamesPage, cupIcon("gold"), 0, null, qsTr("Trophies")) } },
+            { title: qsTr("Play Time"), icon: ic("it_clock"), value: playTime(profile.summary.seconds || 0), help: qsTr("All games started from USCL") }
         ]
     }
 
@@ -682,37 +819,96 @@ Window {
     }
     function addGames() {
         browseRoots = games.roots(); browsePath = ""
-        openPage(browsePage, ic("it_addgames"), gamesCat, browseBack)
+        openPage(browsePage, ic("it_addgames"), gamesCat, browseBack, qsTr("Add Games"))
     }
 
     // ---------------------------------------------------------------- pages
 
     property var pageStack: []        // [{ rows: fn, parentIcon, catIcon, back: fn }]
     readonly property var topPage: pageStack.length ? pageStack[pageStack.length - 1] : null
-    function openPage(rowsFn, parentIcon, catIndex, backFn) {
+    function openPage(rowsFn, parentIcon, catIndex, backFn, headingOverride, presentation) {
+        var heading = headingOverride || (topPage && page.cur ? page.cur.title : xmb.current ? xmb.current.title : "USCL")
+        if (pageStack.length) {
+            var stack = pageStack.slice()
+            stack[stack.length - 1].selected = page.current
+            stack[stack.length - 1].navigation = page.saveNavigation()
+            pageStack = stack
+        }
         var catIcon = cats[catIndex !== undefined ? catIndex : xmb.cat].icon
-        pageStack = pageStack.concat([{ rows: rowsFn, parentIcon: parentIcon, catIcon: catIcon, back: backFn || null }])
-        page.current = 0
+        pageStack = pageStack.concat([{ rows: rowsFn, parentIcon: parentIcon, catIcon: catIcon, title: heading, settingsSection: cats[1].items.findIndex(function(e) { return e.title === heading }), presentation: presentation || "", selected: 0, back: backFn || null }])
+        page.resetNavigation()
+        // start on the first row that does something, not on a status line above it
+        page.current = Math.max(0, page.displayRows.findIndex(function(r) { return !r.disabled }))
         page.fromHome = pageStack.length === 1
         page.open()
     }
-    function popPage() { pageStack = pageStack.slice(0, -1); if (pageStack.length) page.open() }
+    readonly property var pinnedIds: { try { var ids = JSON.parse(prefs.pinnedGames); return Array.isArray(ids) ? ids : [] } catch (e) { return [] } }
+    function togglePin(id) {
+        var ids = pinnedIds.slice(), index = ids.indexOf(id)
+        if (index < 0) ids.push(id); else ids.splice(index, 1)
+        prefs.pinnedGames = JSON.stringify(ids)
+    }
+    function chooseSettingsSection(index) {
+        if (topPage && topPage.settingsSection >= 0) popPage()
+        if (topPage && topPage.presentation === "settings") page.current = index
+        cats[1].items[index].action()
+    }
+    function openConsoleSection(section) {
+        if (section === "library") {
+            // the PS3 Game column lists console folders: its library lists every game itself
+            openPage(function() { return activeTheme === "ps3" ? Array.from({ length: games.count }, function(_, i) { return gameItem(games.get(i)) }) : cats[gamesCat].items.filter(function(e) { return !!e.console }) }, ic("cat_game"), gamesCat, null,
+                     themePalette.nintendo ? qsTr("All Software") : qsTr("Game Library"), "library")
+            return
+        }
+        if (section === "settings") { openPage(function() { return cats[1].items }, ic("cat_settings"), 1, null, qsTr("Settings"), "settings"); return }
+        if (section === "profile") { openPage(profilePage, avatarUrl(prefs.avatar), 0, null, qsTr("My Profile")); return }
+        if (section === "power") { cats[0].items[1].action(); return }
+        var category = {online: 2, party: 4, friends: 5}[section]
+        if (category !== undefined) {
+            if (section === "party") party.refreshServers()
+            if (section === "friends") online.refreshFriends()
+            openPage(function() { return cats[category].items }, cats[category].icon, category, null, cats[category].name)
+            return
+        }
+        if (section === "controllers") { cats[1].items[7].action(); return }
+        if (section === "sound") { openPage(soundSettingsPage, ic("it_sound"), 1, null, qsTr("Sound Settings")); return }
+        if (section === "changelog") { cats[1].items[10].action(); return }
+        var item = cats[gamesCat].items.find(function(e) { return e.id === section })
+        if (item) {
+            item.action()
+            if (topPage && section === "updates") {
+                var stack = pageStack.slice(); stack[stack.length-1].title = item.title; pageStack = stack
+            }
+        }
+    }
+    function popPage() {
+        pageStack = pageStack.slice(0, -1)
+        if (pageStack.length) {
+            page.restoreNavigation(topPage.navigation || {current:topPage.selected || 0})
+            page.open()
+        }
+    }
     function closePages() { pageStack = [] }
 
     // ---------------------------------------------------------------- the crossbar
 
     // column order: Users, Settings, Online, Games, Party, Friends. Games has one entry per console you have games
     // for; ✕ on one opens its games, like the PS3's Game column entries open their lists
+    // games that run in Dolphin, Azahar, melonDS, Cemu, Xenia: no PS3 system software or RPCN
+    readonly property var emuConsoles: ["Wii", "GameCube", "WiiU", "3DS", "DS", "Xbox360"]
+    // the Games entry a game is listed under: Switch 2 games (program ids starting 04) get their own
+    function menuConsole(g) { var c = g.console || "PS3"; return c === "Switch" && /^04/.test(g.serial) ? "Switch2" : c }
     readonly property var presentConsoles: {
         games.count
-        var order = ["PS3", "PS4", "Switch", "Wii", "WiiU", "3DS", "Xbox360"], set = ({})
-        for (var i = 0; i < games.count; i++) set[games.get(i).console || "PS3"] = true
+        var order = ["PS3", "PS4", "Switch", "Switch2", "Wii", "GameCube", "WiiU", "3DS", "DS", "Xbox360"], set = ({})
+        for (var i = 0; i < games.count; i++) set[menuConsole(games.get(i))] = true
         return order.filter(function(c) { return set[c] }).concat(Object.keys(set).filter(function(c) { return order.indexOf(c) < 0 }))
     }
     readonly property var consoleMeta: ({ "PS3": [qsTr("PlayStation 3"), "cat_ps3"], "PS4": [qsTr("PlayStation 4"), "cat_ps4"],
-                                          "Switch": [qsTr("Nintendo Switch"), "cat_switch"],
-                                          "Wii": [qsTr("Wii"), "cat_wii"], "WiiU": [qsTr("Wii U"), "cat_wiiu"],
-                                          "3DS": [qsTr("Nintendo 3DS"), "cat_3ds"], "Xbox360": [qsTr("Xbox 360"), "cat_x360"] })
+                                          "Switch": [qsTr("Nintendo Switch"), "cat_switch"], "Switch2": [qsTr("Nintendo Switch 2"), "cat_switch2"],
+                                          "Wii": [qsTr("Wii"), "cat_wii"], "GameCube": [qsTr("GameCube"), "cat_gamecube"], "WiiU": [qsTr("Wii U"), "cat_wiiu"],
+                                          "3DS": [qsTr("Nintendo 3DS"), "cat_3ds"], "DS": [qsTr("Nintendo DS"), "cat_ds"],
+                                          "Xbox360": [qsTr("Xbox 360"), "cat_x360"] })
     readonly property int gamesCat: 3
     readonly property int partyCat: 4
     readonly property int friendsCat: 5
@@ -720,7 +916,7 @@ Window {
         games.count; games.scanning; system.onlineName; system.firmwareInstalled; system.firmwareVersion; gamepad.count; prefs.avatar
         online.state; online.session; online.message; online.friends; online.friendsLoading; online.friendsError; online.players; online.bans; cfgTick
         updater.state; updater.progress
-        gameUpdates.available; gameUpdates.checking; gameUpdates.busy
+        prefs.pinnedGames; gameUpdates.available; gameUpdates.checking; gameUpdates.busy
         party.state; party.message; party.linked; party.muted; party.deafened; party.voice; party.servers
         launcher.running
         return buildCats()
@@ -728,7 +924,7 @@ Window {
 
     function settingsItem(title, desc, icon, rowsFn) {
         return { title: title, desc: desc, icon: ic(icon), preview: rowsFn().map(function(r) { return r.title }),
-                 action: function() { openPage(rowsFn, ic(icon), 1) } }
+                 action: function() { openPage(rowsFn, ic(icon), 1, null, title) } }
     }
 
     // one game: an XMB item (desc, badge) or a row of its console's page (help, value)
@@ -737,11 +933,13 @@ Window {
         var named = ["PS3", "PS4", "Switch"].indexOf(g.console || "PS3") < 0
         var desc = gameUpdates.available[g.serial] ? updateInfo(g.serial) : named ? (consoleMeta[g.console] || [g.console])[0] : g.serial
         var badge = gameUpdates.available[g.serial] ? qsTr("Update") : ""
+        var cap = online.capability(g.serial)   // the USCL ticker: how well it plays online (GAMES.md)
         return {
-                title: g.title, desc: desc, help: desc, icon: g.icon || ic("it_games"), wide: !!g.icon && wideIcon(g),
-                pic: g.pic || "", console: g.console || "PS3",
-                badge: badge, value: badge,
+                gameId: g.serial, title: g.title, desc: desc, help: desc, icon: g.icon || ic("it_games"), wide: !!g.icon && wideIcon(g),
+                pic: g.pic || "", console: menuConsole(g),
+                badge: badge, value: badge || cap.label, ticker: cap.label, tickerLevel: cap.level,
                 action: function() { play(g) },
+                info: function() { dialog.show(qsTr("Information"), gameInfo(g)) },
                 options: function() {
                     return [{ title: qsTr("Start"), action: function() { play(g) } },
                             g.console === "Switch"
@@ -758,6 +956,8 @@ Window {
                                   else needsName(function() { online.host(g.serial, g.title, g.path, g.console) })
                               } },
                             g.console === "PS3" ? { title: qsTr("Downloadable Content"), action: function() { openDlc(g) } } : null,
+                            { title: qsTr("Trophies"), action: function() { openTrophies(g) } },
+                            { title: pinnedIds.indexOf(g.serial) >= 0 ? qsTr("Unpin from Home") : qsTr("Pin to Home"), action: function() { togglePin(g.serial) } },
                             { title: qsTr("Information"), action: function() { dialog.show(qsTr("Information"), gameInfo(g)) } },
                             { title: qsTr("Remove from List"), action: function() {
                                 dialog.confirm(qsTr("Remove"), qsTr("Take %1 off the list? The game's files stay where they are.").arg(g.title), function() { games.remove(g.serial) })
@@ -769,7 +969,7 @@ Window {
     function wideIcon(g) { return (g.console || "PS3") === "PS3" }
     function consoleGamesPage(c) {
         var rows = []
-        for (var i = 0; i < games.count; i++) { let g = games.get(i); if ((g.console || "PS3") === c) rows.push(gameItem(g)) }
+        for (var i = 0; i < games.count; i++) { let g = games.get(i); if (menuConsole(g) === c) rows.push(gameItem(g)) }
         return rows.length ? rows : [{ title: qsTr("No games"), disabled: true }]
     }
 
@@ -778,8 +978,9 @@ Window {
         // the game that keeps running behind the home screen, first, like the PS3's
         if (launcher.running && runningGame) {
             let g = runningGame
-            gameItems.push({ title: g.title, desc: qsTr("Running"), icon: g.icon || ic("it_games"), wide: !!g.icon && wideIcon(g), badge: qsTr("Running"),
+            gameItems.push({ title: g.title, desc: qsTr("Running"), icon: g.icon || ic("it_games"), wide: !!g.icon && wideIcon(g), badge: qsTr("Running"), running: true, console: menuConsole(g),
                              pic: g.pic || "",
+                             info: function() { dialog.show(qsTr("Information"), gameInfo(g)) },
                              action: resumeGame,
                              options: function() { return [{ title: qsTr("Resume Game"), action: resumeGame },
                                                            { title: qsTr("Close Game"), action: closeGame }] } })
@@ -788,21 +989,33 @@ Window {
         presentConsoles.forEach(function(c) {
             var meta = consoleMeta[c] || [c, "cat_game"]
             var titles = []
-            for (var i = 0; i < games.count; i++) if ((games.get(i).console || "PS3") === c) titles.push(games.get(i).title)
+            for (var i = 0; i < games.count; i++) if (menuConsole(games.get(i)) === c) titles.push(games.get(i).title)
             gameItems.push({ title: meta[0], icon: ic(meta[1]), desc: titles.length === 1 ? qsTr("1 game") : qsTr("%1 games").arg(titles.length), preview: titles,
                              action: function() { openPage(function() { return consoleGamesPage(c) }, ic(meta[1]), gamesCat) } })
         })
+        // Modern dashboards show games directly in their software strip. The XMB
+        // retains its original console folders; both paths use the same game actions.
+        if (activeTheme !== "ps3") {
+            gameItems = gameItems.filter(function(item) { return !!item.running })
+            for (var gameIndex = 0; gameIndex < games.count; gameIndex++) {
+                var listedGame = games.get(gameIndex)
+                if (launcher.running && runningGame && listedGame.serial === runningGame.serial) continue
+                gameItems.push(gameItem(listedGame))
+            }
+        }
         var pending = Object.keys(gameUpdates.available).length
         // the library-wide items follow the consoles
         var util = [
-            { title: qsTr("Add Games"), icon: ic("it_addgames"), action: addGames,
+            { id: "add", title: qsTr("Add Games"), icon: ic("it_addgames"), action: addGames,
               desc: games.scanning ? qsTr("Looking for games...") : qsTr("Find the games in a folder, and every folder inside it") },
-            { title: qsTr("Game Updates"), icon: ic("it_update"), badge: pending ? String(pending) : "",
-              action: function() { updatePick = ({}); openPage(updatesPage, ic("it_update"), gamesCat) },
+            { id: "updates", title: qsTr("Game Updates"), icon: ic("it_update"), badge: pending ? String(pending) : "",
+              action: function() { updatePick = ({}); openPage(updatesPage, ic("it_update"), gamesCat, null, qsTr("Game Updates")) },
               desc: gameUpdates.busy ? gameUpdates.status
                   : pending ? qsTr("%n game(s) have updates: choose which to install", "", pending)
                   : gameUpdates.checking ? qsTr("Checking for updates...") : qsTr("All your games are up to date") },
-            { title: qsTr("How to Play"), icon: ic("it_help"), action: guide, desc: qsTr("Controls, quitting a game, and playing online") }
+            { id: "trophies", title: qsTr("Trophy Collection"), icon: cupIcon("gold"), action: function() { openPage(trophyGamesPage, cupIcon("gold"), gamesCat, null, qsTr("Trophies")) },
+              desc: qsTr("%1 trophies  ·  %2").arg(profile.summary.earned || 0).arg(trophyCounts(profile.summary)) },
+            { id: "help", title: qsTr("How to Play"), icon: ic("it_help"), action: guide, desc: qsTr("Controls, quitting a game, and playing online") }
         ]
 
         var active = online.state !== "off"
@@ -844,26 +1057,32 @@ Window {
             friends.push({ title: qsTr("No Friends Online"), icon: ic("cat_friends"), desc: qsTr("✕ to check again"), action: online.refreshFriends })
         online.friends.forEach(function(f) {
             var away = ["Away", "Snooze", "Busy"].indexOf(f.state) >= 0
+            var playing = f.profile && f.profile.playing
+            var status = f.session ? qsTr("In a USCL session")
+                       : !f.online ? qsTr("Offline")
+                       : playing ? qsTr("Playing %1").arg(playing)
+                       : f.playing ? qsTr("Playing a game")
+                       : f.state === "Busy" ? qsTr("Busy") : away ? qsTr("Away") : qsTr("Online")
+            let person = { id: f.id, name: f.name, avatar: f.avatar || "", level: f.level || 0, session: f.session || "", me: false,
+                           state: !f.online ? "offline" : away ? "away" : "online", status: status }
             friends.push({
                 title: f.name, icon: f.avatar || ic("it_person"), friend: true,
-                status: !f.online ? "offline" : away ? "away" : "online",
+                status: person.state,
                 cardColor: f.color || "", level: f.level || 0,
-                desc: f.session ? qsTr("In a USCL session: ✕ to join")
-                    : !f.online ? qsTr("Offline")
-                    : f.playing ? qsTr("Playing a game")
-                    : f.state === "Busy" ? qsTr("Busy") : away ? qsTr("Away") : qsTr("Online"),
-                action: f.session ? function() { needsName(function() { online.join(f.session) }) }
-                                  : function() { notice.show(f.online ? qsTr("%1 isn't in a USCL session").arg(f.name) : qsTr("%1 is offline").arg(f.name), ic("it_person")) }
+                desc: status, value: f.session ? qsTr("Session") : !f.online ? qsTr("Offline") : playing || f.playing ? qsTr("Playing") : away ? qsTr("Away") : qsTr("Online"),
+                help: status + "  ·  " + (f.session ? qsTr("✕ to join or view their profile") : qsTr("✕ for their USCL or Steam profile")),
+                action: function() { options.show(friendOptions(person), 0) },
+                options: function() { return friendOptions(person) }
             })
         })
 
         return [
-            { name: qsTr("Users"), icon: ic("cat_users"), items: [
+            { id: "users", name: qsTr("Users"), icon: ic("cat_users"), items: [
                 { title: system.onlineName || qsTr("User"), icon: avatarUrl(prefs.avatar), desc: qsTr("Your profile: change your name or picture"),
                   preview: [qsTr("Online ID"), qsTr("Picture"), qsTr("Steam Account")], action: function() { openPage(profilePage, avatarUrl(prefs.avatar), 0) } },
                 { title: qsTr("Turn Off System"), icon: ic("it_power"), desc: qsTr("Quit USCL and go back to the desktop"),
                   action: function() { dialog.confirm(qsTr("Turn Off System"), qsTr("Quit USCL?"), function() { online.stop(); Qt.quit() }) } } ] },
-            { name: qsTr("Settings"), icon: ic("cat_settings"), items: [
+            { id: "settings", name: qsTr("Settings"), icon: ic("cat_settings"), items: [
                 settingsItem(qsTr("System Update"), updater.state === "available" ? qsTr("USCL %1 is available").arg(updater.latest)
                              : system.firmwareInstalled ? qsTr("PS3 system software %1 installed").arg(system.firmwareVersion) : qsTr("Install the PS3 system software (games need it)"), "it_update", systemUpdatePage),
                 settingsItem(qsTr("Game Settings"), qsTr("How games look and run: resolution, frame rate, upscaling"), "it_games", gameSettingsPage),
@@ -874,25 +1093,28 @@ Window {
                 settingsItem(qsTr("Date and Time Settings"), qsTr("How the date and time are shown"), "it_clock", dateTimePage),
                 settingsItem(qsTr("Accessory Settings"), qsTr("Controllers and button assignments"), "it_gamepad", accessoryPage),
                 settingsItem(qsTr("Network Settings"), qsTr("Online ID and the connection test"), "it_network", networkSettingsPage),
-                settingsItem(qsTr("System Settings"), qsTr("Language, system information and setup"), "it_system", systemSettingsPage) ] },
-            { name: qsTr("Online"), icon: ic("cat_network"), items: network },
-            { name: qsTr("Game"), icon: ic("cat_game"), items: gameItems.concat(util) },
-            { name: qsTr("Party"), icon: ic("cat_party"), items: partyItems() },
-            { name: qsTr("Friends"), icon: ic("cat_friends"), items: friends }
+                settingsItem(qsTr("System Settings"), qsTr("Language, system information and setup"), "it_system", systemSettingsPage),
+                { title: qsTr("USCL Changelog"), icon: ic("it_system"), desc: qsTr("Read what changed in this build, available offline"),
+                  action: function() { dialog.show(qsTr("USCL Changelog — %1").arg(system.version), system.changelog(), { markdown: true }) } } ] },
+            { id: "online", name: qsTr("Online"), icon: ic("cat_network"), items: network },
+            { id: "games", name: qsTr("Game"), icon: ic("cat_game"), items: gameItems.concat(util) },
+            { id: "party", name: qsTr("Party"), icon: ic("cat_party"), items: partyItems() },
+            { id: "friends", name: qsTr("Friends"), icon: ic("cat_friends"), items: friends }
         ]
     }
 
     // ---------------------------------------------------------------- sounds
 
     readonly property var sounds: ({ cursor: sCursor, category: sCategory, select: sSelect, back: sBack, error: sError, notify: sNotify, startup: sStartup })
+    readonly property real menuSoundGain: !prefs.sounds ? 0 : Math.pow(Math.max(0, Math.min(100, prefs.menuVolume)) / 100, 2)
     function sound(name) { if (prefs.sounds && sounds[name]) sounds[name].play() }
-    SoundEffect { id: sCursor; source: system.soundUrl("cursor") }
-    SoundEffect { id: sCategory; source: system.soundUrl("category") }
-    SoundEffect { id: sSelect; source: system.soundUrl("select") }
-    SoundEffect { id: sBack; source: system.soundUrl("back") }
-    SoundEffect { id: sError; source: system.soundUrl("error") }
-    SoundEffect { id: sNotify; source: system.soundUrl("notify") }
-    SoundEffect { id: sStartup; source: system.soundUrl("startup") }
+    SoundEffect { id: sCursor; objectName: "sCursor"; volume: root.menuSoundGain; source: system.soundUrl("cursor", root.activeTheme) }
+    SoundEffect { id: sCategory; objectName: "sCategory"; volume: root.menuSoundGain; source: system.soundUrl("category", root.activeTheme) }
+    SoundEffect { id: sSelect; objectName: "sSelect"; volume: root.menuSoundGain; source: system.soundUrl("select", root.activeTheme) }
+    SoundEffect { id: sBack; objectName: "sBack"; volume: root.menuSoundGain; source: system.soundUrl("back", root.activeTheme) }
+    SoundEffect { id: sError; objectName: "sError"; volume: root.menuSoundGain; source: system.soundUrl("error", root.activeTheme) }
+    SoundEffect { id: sNotify; objectName: "sNotify"; volume: root.menuSoundGain; source: system.soundUrl("notify", root.activeTheme) }
+    SoundEffect { id: sStartup; objectName: "sStartup"; volume: root.menuSoundGain; source: system.soundUrl("startup", root.activeTheme) }
 
     // ---------------------------------------------------------------- input: whatever is on top gets it
 
@@ -905,9 +1127,11 @@ Window {
         if (prompt.open) prompt.pad(b)
         else if (dialog.open) dialog.input(b)
         else if (options.open) options.input(b)
+        else if (profileCard.open) profileCard.input(b)
         else if (topPage) page.input(b)
         else if (setup.open) setup.input(b)
-        else xmb.input(b)
+        else if (activeTheme === "ps3") xmb.input(b)
+        else dashboard.input(b)
     }
 
     Connections {
@@ -926,14 +1150,20 @@ Window {
             sound("category")
         }
         function onFinished(crashed, details) {
+            var wasSwitch = !!runningGame && runningGame.console === "Switch"
             runningGame = null
+            profile.gameStopped()
             if (ownSession) { ownSession = false; online.stop() } // the game's own session ends with it
             // the window manager may have taken us out of full screen when the game's window appeared
             if (!windowed) { root.showFullScreen(); root.requestActivate() }
             games.reload()
             system.refresh()
             cfgTick++
-            if (crashed) {
+            var why = wasSwitch ? switchFailure(details) : ""
+            if (why) {
+                sound("error")
+                dialog.show(qsTr("Switch Emulation"), why)
+            } else if (crashed) {
                 sound("error")
                 dialog.show(qsTr("Error"), qsTr("The game stopped unexpectedly.\n\n") + details.split("\n").slice(-4).join("\n"))
             } else if (nextGame) {
@@ -965,18 +1195,43 @@ Window {
         target: games
         function onScanFailed(message) { dialog.show(qsTr("Add Games"), message) }
         function onCountChanged() { checkGameUpdates() }
-        function onScanFinished(added, known, encrypted) {
+        function onScanFinished(added, known, encrypted, archives) {
             sound("notify")
             if (added)
                 notice.show(qsTr("%n game(s) added", "", added), ic("it_addgames"))
             else if (known)
                 notice.show(qsTr("Those games are already in your library"), ic("it_addgames"))
-            if (encrypted)
+            if (archives)   // e.g. a Switch game still in its .nsp.rar: nothing can read it until it's extracted
+                dialog.show(qsTr("Add Games"), qsTr("%n game file(s) there are still packed in .rar, .7z or .zip archives, so USCL can't read them. Extract them (7-Zip, WinRAR, or your file manager), then Add Games again.", "", archives))
+            else if (encrypted)
                 dialog.show(qsTr("Add Games"), qsTr("%n disc image(s) there are still encrypted, so no emulator can read them. Decrypt them first (a .dec.iso, or the extracted disc folder), then add them again.", "", encrypted))
             else if (!added && !known)
-                dialog.show(qsTr("Add Games"), qsTr("No games were found. Choose PS3 disc folders or ISOs, or extracted Switch .nsp, .xci or .nro files. Extract .rar and .zip archives first; Switch updates and DLC are installed through Switch Settings."))
+                dialog.show(qsTr("Add Games"), qsTr("No games were found. USCL finds PS3 disc folders and ISOs, PS4 games, Switch .nsp/.nsz/.xci/.xcz/.nro, Wii and GameCube discs (.iso, .wbfs, .rvz, .gcz), Wii U (.wua, .wux, extracted games), 3DS (.3ds, .cci, .cxi), DS (.nds) and Xbox 360 ISOs. Extract .rar, .7z and .zip archives first; Switch updates and DLC are installed through Switch Settings."))
+        }
+        // Switch keys / system software (at start, after Add Games, from Settings): say what changed
+        function onSwitchFilesDone(installed, tooNew, error) {
+            if (switchKeysGame) {   // a game waiting on this search (launchGame): start it, or show why it can't
+                var waiting = switchKeysGame
+                switchKeysGame = null
+                cfgTick++
+                launchGame(waiting)
+                return
+            }
+            if (setup.open) return   // the setup screen shows it
+            if (error) dialog.show(qsTr("Switch Emulation"), error)
+            else if (installed) {
+                notice.show(qsTr("Switch: installed %1").arg(installed), ic("cat_switch"))
+                if (tooNew.length) dialog.show(qsTr("Switch Emulation"), qsTr("System software %1 is on this PC too, but it needs newer console keys than yours, so %2 was installed.")
+                                                                         .arg(tooNew.join(", ")).arg(launcher.switchFiles().version || qsTr("an older one")))
+            } else if (switchLookRequested)
+                notice.show(qsTr("No newer Switch keys or system software found"), ic("cat_switch"))
+            switchLookRequested = false
+            cfgTick++
         }
     }
+    property bool switchLookRequested: false
+    property string switchKeysTried: ""   // the Switch game whose start already searched for keys once
+    property var switchKeysGame: null     // the Switch game waiting for that search
     Connections {
         target: online
         function onStateChanged() {
@@ -988,15 +1243,36 @@ Window {
                 onlineGame = null
                 if (online.state === "off") ownSession = false
                 if (online.state === "off" && g.console === "Switch") {
-                    dialog.show(qsTr("Online Session"), online.message || qsTr("Couldn't start the Switch session. Try hosting again."))
+                    dialog.show(qsTr("Online Session"), online.message || qsTr("Couldn't start the Switch session. Try hosting again."),
+                                { buttons: [{ title: qsTr("Start Offline"), action: function() { launchGame(g) } }, { title: qsTr("Cancel") }] })
                     return
                 }
                 launchGame(g)
             }
+            if ((online.state === "hosting" || online.state === "joined") && launcher.running) profile.sessionOnline()
             if (online.state === "hosting" || online.state === "joined") { sound("notify"); notice.show(sessionText(), ic("it_stream")) }
             else if (online.state === "off" && online.message) { sound("error"); notice.show(online.message, ic("it_nettest")) }
         }
         function onNotice(text) { sound("error"); notice.show(text, ic("it_person")) }
+    }
+    Connections {
+        target: profile
+        // over the game while it's on screen (a window of its own), else on the home screen
+        function onUnlocked(trophy) { (launcher.gameShown ? overlayToast : stageToast).show(trophy) }
+    }
+    Window {
+        id: trophyOverlay
+        objectName: "trophyOverlay"
+        flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
+        color: "transparent"
+        screen: root.screen
+        // the toast's own spot on a 1920x1080 stage fitted to the screen, like the home screen's
+        readonly property real s: Math.min(Screen.width / 1920, Screen.height / 1080)
+        x: Screen.virtualX + (Screen.width - 1920 * s) / 2 + overlayToast.stageX * s
+        y: Screen.virtualY + (Screen.height - 1080 * s) / 2 + overlayToast.stageY * s
+        width: Math.ceil(overlayToast.width * s); height: Math.ceil(overlayToast.height * s)
+        visible: overlayToast.active
+        TrophyToast { id: overlayToast; theme: root.activeTheme; scale: trophyOverlay.s; transformOrigin: Item.TopLeft; onShown: root.sound("notify") }
     }
     Connections {
         target: system
@@ -1004,6 +1280,7 @@ Window {
     }
 
     Item {
+        id: mainInput
         anchors.fill: parent
         focus: true
         Keys.onPressed: function(e) {
@@ -1011,23 +1288,33 @@ Window {
             map[Qt.Key_Up] = "up"; map[Qt.Key_Down] = "down"; map[Qt.Key_Left] = "left"; map[Qt.Key_Right] = "right"
             map[Qt.Key_Return] = "accept"; map[Qt.Key_Enter] = "accept"; map[Qt.Key_Escape] = "back"; map[Qt.Key_Backspace] = "back"
             map[Qt.Key_Space] = "options"; map[Qt.Key_Menu] = "options"; map[Qt.Key_I] = "info"
-            map[Qt.Key_PageUp] = "l1"; map[Qt.Key_PageDown] = "r1"
+            map[Qt.Key_Home] = "home"; map[Qt.Key_PageUp] = "l1"; map[Qt.Key_PageDown] = "r1"
             if (map[e.key]) { root.input(map[e.key]); e.accepted = true }
         }
 
         // everything is laid out on a 1920x1080 stage (the kodi-xmb numbers), scaled to the window
         Item {
             id: stage
-            readonly property real s: root.height / 1080
-            width: root.width / s; height: 1080
+            objectName: "consoleStage"
+            clip: true
+            readonly property real s: Math.min(root.width / 1920, root.height / 1080)
+            width: 1920; height: 1080
+            x: (root.width - width * s) / 2
+            y: (root.height - height * s) / 2
             scale: s
             transformOrigin: Item.TopLeft
 
             Background {
+                visible: root.activeTheme === "ps3"
                 anchors.fill: parent
                 tint: root.tint
                 shade: root.shade
-                running: !launcher.running
+                running: !launcher.running && root.activeTheme === "ps3"
+            }
+            Rectangle {
+                anchors.fill: parent
+                visible: root.activeTheme !== "ps3"
+                color: themePalette.background
             }
 
             // the focused game's picture (PIC1.PNG, or downloaded art) behind the menus, like the PS3's
@@ -1042,11 +1329,13 @@ Window {
 
             Xmb {
                 id: xmb
+                objectName: "homeNavigation"
+                visible: root.activeTheme === "ps3" && opacity > 0
                 anchors.fill: parent
                 cats: root.cats
                 cat: Math.min(prefs.xmbColumn, root.friendsCat) // an older layout had a column per console
                 // the crossbar slides out to the left while an inner screen is open
-                opacity: root.topPage || setup.open || boot.running ? 0 : 1
+                opacity: root.activeTheme !== "ps3" || root.topPage || setup.open || boot.running ? 0 : 1
                 transform: Translate { x: root.topPage ? -120 : 0; Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutSine } } }
                 Behavior on opacity { NumberAnimation { duration: 200 } }
                 onCatChanged: {
@@ -1056,6 +1345,21 @@ Window {
                 }
                 onSound: function(name) { root.sound(name) }
                 onShowOptions: function(e) { options.show(e.options(), 0) }
+            }
+
+            ConsoleHome {
+                id: dashboard
+                objectName: "consoleDashboard"
+                anchors.fill: parent
+                theme: root.activeTheme
+                animate: root.active && !launcher.running
+                userName: system.onlineName || online.steamName || qsTr("User")
+                avatar: root.avatarUrl(prefs.avatar)
+                navigation: xmb
+                pinnedIds: root.pinnedIds
+                onSectionRequested: function(section) { root.openConsoleSection(section) }
+                visible: root.activeTheme !== "ps3" && !root.topPage && !setup.open && !boot.running
+                onNavigate: function(button) { root.input(button) }
             }
 
             Setup {
@@ -1069,6 +1373,20 @@ Window {
 
             Page {
                 id: page
+                objectName: "settingsPage"
+                theme: root.activeTheme
+                heading: root.topPage ? root.topPage.title : ""
+                presentation: root.topPage ? root.topPage.presentation || "" : ""
+                settingsSections: root.cats[1].items
+                settingsSection: root.topPage ? root.topPage.settingsSection === undefined ? -1 : root.topPage.settingsSection : -1
+                onSettingsSectionChosen: function(index) { root.chooseSettingsSection(index) }
+                onLibraryAction: function(section) { root.openConsoleSection(section) }
+                property bool sortReady: false
+                Component.onCompleted: { setSort(prefs.librarySort); sortReady = true; prefs.librarySort = sortMode; }
+                onSortModeChanged: if (sortReady) prefs.librarySort = sortMode
+                onSortRequested: options.show(page.sortChoices.map(function(choice) {
+                    return {title:choice.title,checked:choice.key === page.sortMode,action:function() { page.setSort(choice.key); }};
+                }))
                 anchors.fill: parent
                 visible: !!root.topPage
                 rows: root.topPage ? root.topPage.rows() : []
@@ -1080,7 +1398,11 @@ Window {
             }
 
             ClockBox {
-                x: stage.width - 40 - width; y: 44
+                theme: root.activeTheme
+                // Xbox 360 Classic home: left of the blades stacked on the right
+                x: stage.width - (root.activeTheme === "ps5" ? 56 : root.activeTheme === "x360classic" && dashboard.visible ? 100 + (3 - dashboard.tab) * 70 : 40) - width
+                Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+                y: root.activeTheme === "ps5" ? 28 : root.activeTheme === "switch" || root.activeTheme === "switch2" ? 80 : 44
                 avatar: root.avatarUrl(prefs.avatar)
                 internet: system.internet
                 pads: gamepad.count
@@ -1093,40 +1415,57 @@ Window {
                 Behavior on opacity { NumberAnimation { duration: 400 } }
             }
 
-            Notice { id: notice; x: stage.width - 40 - width; y: 124 }
+            Notice { id: notice; theme: root.activeTheme; x: stage.width - 40 - width; y: 124 }
+            TrophyToast { id: stageToast; objectName: "trophyToast"; theme: root.activeTheme; x: stageX; y: stageY; onShown: root.sound("notify") }
+
+            ProfileCard {
+                id: profileCard
+                objectName: "profileCard"
+                theme: root.activeTheme
+                dateFormat: prefs.dateFormat
+                gameIcon: root.profileGameIcon
+                // live: a friend's profile follows the friends list as it refreshes
+                uscl: person.me ? profile.summary : ((online.friends.find(function(f) { return f.id === person.id }) || {}).profile || {})
+                steam: online.steamProfiles[person.id] || {}
+                onSound: function(name) { root.sound(name) }
+                onOpenGame: function(game) { root.openTrophies(game) }
+                onJoin: { let session = person.session; root.needsName(function() { online.join(session) }) }
+                onOpenSteam: online.openSteamProfile(person.me ? "" : person.id)
+            }
 
             OptionsPanel {
                 id: options
+                objectName: "themeOptions"
+                theme: root.activeTheme
                 onSound: function(name) { root.sound(name) }
             }
 
             Dialog {
                 id: dialog
+                objectName: "mainDialog"
+                theme: root.activeTheme
                 onSound: function(name) { root.sound(name) }
             }
 
             TextPrompt {
                 id: prompt
+                theme: root.activeTheme
+                onClosed: mainInput.forceActiveFocus()
                 onSound: function(name) { root.sound(name) }
             }
 
-            // while a game (or the classic window) is on screen
-            Rectangle {
+            // Under the emulator window: theme-aware handoff and return screen. Never steals game focus.
+            GameLaunch {
+                objectName: "gameLaunchScreen"
                 anchors.fill: parent
-                color: "black"
-                opacity: launcher.gameShown ? 0.92 : 0
-                visible: opacity > 0
-                Behavior on opacity { NumberAnimation { duration: 300 } }
-                Column {
-                    anchors.centerIn: parent
-                    spacing: 18
-                    Text { anchors.horizontalCenter: parent.horizontalCenter; text: launcher.title; color: "white"; font.pixelSize: 44 }
-                    Text {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        text: root.xboxPad ? qsTr("Press the Guide button to come back here; the game keeps running") : qsTr("Press the PS button to come back here; the game keeps running")
-                        color: "#b0ffffff"; font.pixelSize: 25
-                    }
-                }
+                theme: root.activeTheme
+                shown: launcher.gameShown
+                starting: launcher.starting
+                title: launcher.title
+                gameIcon: runningGame ? runningGame.icon || "" : ""
+                windowActive: root.active
+                xboxPad: root.xboxPad
+                homeSupported: !!runningGame && (runningGame.console || "PS3") === "PS3"
             }
 
             // startup: the boot screen, then the crossbar
@@ -1144,7 +1483,10 @@ Window {
     Component.onCompleted: {
         if (!smokeTest) {
             online.startSteam()
+            profile.publish()         // friends see your profile (Steam Rich Presence) while USCL is open
+            online.startPresence()
             checkGameUpdates()
+            games.setupSwitchFiles()   // Switch keys / system software put on the PC since: installed in the background
         }
         if (prefs.bootScreen) boot.start()
         else { boot.quick(); sound("startup") }

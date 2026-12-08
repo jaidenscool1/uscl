@@ -7,9 +7,19 @@ One program: the home screen (`uscl-shell`, what USCL opens to), the emulators, 
 |---|---|---|
 | Home screen, `uscl-bridge` | ✅ | ✅ |
 | PS3: our RPCS3 (`uscl-rpcs3`, with the **USCL > Online** panel), `uscl-rpcn`, `dw-server` (uscl-dw) | ✅ | ✅ |
-| PS4: our shadPS4 + shadNet (`uscl-shadps4`, `uscl-shadnet`) | not yet | when built with them (`USCL_SHADPS4_BUILD` / `USCL_SHADNET_BUILD`) |
-| Switch: our Eden core (`uscl-eden`) | not yet | not yet (build it with `tools/dev-scripts/build-switch-core.sh`) |
-| Wii / GameCube, 3DS, Wii U: Dolphin, Azahar, Cemu | not yet | no: USCL starts the player's Flathub apps |
+| PS4: our shadPS4 + shadNet (`uscl-shadps4`, `uscl-shadnet`) | ✅ `shadps4.exe`, `shadNet\` | ✅ |
+| Wii / GameCube: our Dolphin (`uscl-dolphin`) | ✅ `Dolphin\` | ✅ |
+| 3DS: our Azahar + room server (`uscl-3ds`) | ✅ `Azahar\` | ✅ |
+| Switch: our Eden (`uscl-eden`) | ✅ `Eden\` | ✅ |
+| Switch 2: our Eglantine (`uscl-eglantine`) | ✅ `Eglantine\` | ✅ |
+| DS: our melonDS (`uscl-melonds`) | ✅ `melonDS\` | ✅ |
+| Wii U: Cemu | no | no: USCL starts the player's Flathub app |
+
+Windows: `.github/workflows/windows-emulators.yml` builds each emulator (pinned base + our patches, table in
+`windows/emulators.sh`) once and keeps it on the `ci-cache` draft release; the installer workflow runs it first.
+Each Qt-based one gets its own folder so its Qt DLLs don't clash with RPCS3's. Linux: build each portable (no
+`-march=native`) and point `build-linux.sh` at it (`USCL_*_BUILD` / `USCL_*_BIN`, see the script's header); one
+missing is left out with a message.
 
 No games, console keys or firmware are ever packaged.
 
@@ -50,3 +60,20 @@ The private key is `~/.config/uscl-signing/update-key.pem` on the maintainer's P
 GitHub, not in CI), so a compromised repo or CI run can't ship an update USCL would install. **Back it up**
 somewhere offline: without it no further update can be published to existing installs (a new key means
 everyone reinstalls once).
+
+### v0.5.4-alpha Linux provenance
+
+This release's AppImage reuses the native emulator and existing server dependencies from
+the checksum- and Ed25519-verified v0.5.1-alpha AppImage, then rebuilds the shell as
+0.5.4-alpha and deploys its Qt dependencies. It adds `eden-room`, newly built
+from the pinned Eden source (PR #21); the other native programs retain their baseline. This avoids packaging unrelated local
+core development changes. Linux native loading-color patches are not included in
+those retained cores; the shell's themed launch screen is included. Windows builds
+the release patch manifest through its installer workflow. Neither platform includes
+the unmerged Switch 2 work in PR #18 or the native PS4 preview in PR #19.
+
+The added Linux room server was built in a separate build directory against clean
+Eden revision `96b55457d499e63853d6f8b6a9476e89fabcc4b9` (pinned base plus patches
+0001–0012). Patch 0013 changes only the graphical loading screen and does not affect
+the standalone room. Its help command and private loopback UDP startup passed on
+Linux; this does not establish a new two-PC game-session result.

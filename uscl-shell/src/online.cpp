@@ -1,9 +1,16 @@
 #include "online.h"
 #include "games.h"
+#include "profile.h"
 #include "launcher.h"
+#include "switchcontent.h"
 #include "switchcore.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QXmlStreamReader>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -16,6 +23,7 @@
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QTcpServer>
 #include <QUdpSocket>
@@ -119,11 +127,13 @@ Online::Online(QObject* parent)
 		{
 			// friends in a USCL session first, then online, then offline; by name within each
 			QVariantList in_session, online, offline;
+			const QString profiles = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/friend-profiles";
 			for (const QJsonValue& v : doc.array())
 			{
 				QVariantMap f = v.toObject().toVariantMap();
 				if (v["avatar"].isString())
 					f["avatar"] = QUrl::fromLocalFile(v["avatar"].toString()).toString();
+				f["profile"] = friendProfile(v["id"].toString(), f.take("uscl").toMap(), profiles);
 				(v["session"].isString() ? in_session : v["online"].toBool(true) ? online : offline).push_back(f);
 			}
 			const auto by_name = [](const QVariant& a, const QVariant& b) {
@@ -135,10 +145,68 @@ Online::Online(QObject* parent)
 		}
 		emit friendsChanged();
 	});
+	// Steam closed or wasn't up yet: try again every half minute (startPresence checks Steam first)
+	m_presence_retry.setInterval(30 * 1000);
+	connect(&m_presence_retry, &QTimer::timeout, this, &Online::startPresence);
+	connect(&m_presence, &QProcess::finished, this, [this] { m_presence_retry.start(); });
+}
+
+void Online::startPresence()
+{
+	if (m_presence.state() != QProcess::NotRunning)
+		return;
+	m_presence_retry.start();
+	if (!steamRunning())
+		return;
+#ifdef __linux__
+	m_presence.setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+#endif
+	// it quits when its stdin closes: when USCL quits or crashes (Windows too)
+	m_presence.start(toolPath("uscl-bridge"), {"presence", Profile::presenceFile()});
+	if (m_presence.waitForStarted(3000))
+		m_presence_retry.stop();
+}
+
+void Online::openSteamProfile(const QString& id)
+{
+	// the Steam client's own page; the web profile when the client doesn't take steam:// links
+	if (!QDesktopServices::openUrl(QUrl(id.isEmpty() ? "steam://url/SteamIDMyProfile" : "steam://url/SteamIDPage/" + id)) && !id.isEmpty())
+		QDesktopServices::openUrl(QUrl("https://steamcommunity.com/profiles/" + id));
+}
+
+QVariantMap Online::friendProfile(const QString& id, const QVariantMap& keys, const QString& cacheDir)
+{
+	static const QRegularExpression steam_id("^[0-9]{1,20}$");
+	if (!steam_id.match(id).hasMatch())
+		return {};
+	const QString file = cacheDir + '/' + id + ".json";
+	QVariantMap live = Profile::readPresence(keys);
+	if (!live.isEmpty())
+	{
+		live["seen"] = QDateTime::currentSecsSinceEpoch();
+		QDir().mkpath(cacheDir);
+		QSaveFile f(file);
+		if (f.open(QIODevice::WriteOnly))
+		{
+			f.write(QJsonDocument(QJsonObject::fromVariantMap(live)).toJson(QJsonDocument::Compact));
+			f.commit();
+		}
+		live["live"] = true;
+		return live;
+	}
+	QFile f(file);
+	if (!f.open(QIODevice::ReadOnly))
+		return {};
+	QVariantMap cached = QJsonDocument::fromJson(f.readAll()).object().toVariantMap();
+	cached["playing"] = QString(); // only true while they're on
+	cached["live"] = false;
+	return cached;
 }
 
 Online::~Online()
 {
+	m_presence.closeWriteChannel();
+	m_presence.waitForFinished(2000);
 	stop();
 	for (QProcess* p : m_services)
 	{
@@ -203,6 +271,20 @@ QString Online::preparePs4()
 	QDir().mkpath(user);
 	if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
 		f.write(QJsonDocument(root).toJson());
+	// USCL shows trophies in the theme's own style (Profile + TrophyToast.qml): shadPS4's popup would be a second one
+	QFile config(user + "/config.json");
+	if (config.open(QIODevice::ReadOnly))
+	{
+		QJsonObject c = QJsonDocument::fromJson(config.readAll()).object();
+		config.close();
+		QJsonObject general = c["General"].toObject();
+		if (!c.isEmpty() && !general["trophy_popup_disabled"].toBool() && config.open(QIODevice::WriteOnly | QIODevice::Truncate))
+		{
+			general["trophy_popup_disabled"] = true;
+			c["General"] = general;
+			config.write(QJsonDocument(c).toJson());
+		}
+	}
 	return dir;
 }
 
@@ -254,10 +336,10 @@ QString Online::sanitizeName(const QString& persona)
 	return out;
 }
 
-QString Online::personaFromVdf(const QByteArray& vdf)
+QString Online::personaFromVdf(const QByteArray& vdf, QString* steamId)
 {
 	// loginusers.vdf: "users" { "<steamid>" { "PersonaName" "..." "MostRecent" "1" "timestamp" "..." } ... }
-	static const QRegularExpression user(R"re("\d+"\s*\{([^{}]*)\})re");
+	static const QRegularExpression user(R"re("(\d+)"\s*\{([^{}]*)\})re");
 	static const QRegularExpression field(R"re("(\w+)"\s+"((?:[^"\\]|\\.)*)")re");
 	QString best;
 	qint64 best_time = -1;
@@ -267,7 +349,8 @@ QString Online::personaFromVdf(const QByteArray& vdf)
 		QString name;
 		qint64 time = 0;
 		bool recent = false;
-		auto f = field.globalMatch(it.next().captured(1));
+		const auto u = it.next();
+		auto f = field.globalMatch(u.captured(2));
 		while (f.hasNext())
 		{
 			const auto m = f.next();
@@ -285,9 +368,57 @@ QString Online::personaFromVdf(const QByteArray& vdf)
 		{
 			best = name;
 			best_time = time;
+			if (steamId)
+				*steamId = u.captured(1);
 		}
 	}
 	return best;
+}
+
+QVariantMap Online::capability(const QString& serial)
+{
+	static const QString tracker = [] {
+		QFile f(":/uscl/GAMES.md");
+		return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+	}();
+	return capability(serial, tracker);
+}
+
+QVariantMap Online::capability(const QString& serial, const QString& tracker)
+{
+	// the game's row: its serial in a cell ("| BLUS31011 |" or "| [BLUS31011](games/...) |"), then its status emoji
+	QString level;
+	if (!serial.isEmpty())
+	{
+		const QRegularExpression row("^\\|.*\\|\\s*\\[?" + QRegularExpression::escape(serial) + "\\]?(?:\\([^)]*\\))?\\s*\\|(.*)$",
+		                             QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+		const QString rest = row.match(tracker).captured(1);
+		for (const QString& cell : rest.split('|'))
+		{
+			const QString c = cell.trimmed();
+			if (c.startsWith(QString::fromUtf8("✅"))) level = "online";
+			else if (c.startsWith(QString::fromUtf8("🧪"))) level = "beta";
+			else if (c.startsWith(QString::fromUtf8("🚧")) || c.startsWith(QString::fromUtf8("📋"))) level = "soon";
+			else if (c.startsWith(QString::fromUtf8("🟠")) || c.startsWith(QString::fromUtf8("⬜")) || c.startsWith(QString::fromUtf8("❌"))) level = "offline";
+			if (!level.isEmpty())
+				break;
+		}
+	}
+	const bool untested = level.isEmpty() && supports(serial);
+	if (level.isEmpty())
+		level = untested ? "beta" : "offline";
+	QString label, detail;
+	if (level == "online")
+		label = tr("USCL Online"), detail = tr("Plays online with friends through USCL.");
+	else if (level == "beta")
+		label = tr("USCL Online Beta"),
+		detail = untested ? tr("Online through USCL should work, but hasn't been tested with this game yet.")
+		                  : tr("Online works in USCL's tests, but hasn't been confirmed between two PCs yet.");
+	else if (level == "soon")
+		label = tr("USCL Online Soon"), detail = tr("Online play is being worked on. The game plays offline for now.");
+	else
+		label = tr("Offline"), detail = tr("Plays offline. USCL doesn't support online play for this game yet.");
+	return {{"level", level}, {"label", label}, {"detail", detail}};
 }
 
 bool Online::supports(const QString& serial)
@@ -296,7 +427,7 @@ bool Online::supports(const QString& serial)
 	static const QStringList rpcn_only = {"BLUS31426"}; // Minecraft
 	// Wii (Dolphin NetPlay): library ids are "Wii-<name>" (uscl-shell/tools/scan_emu_games.py)
 	// Switch 2 (04...) runs on Eglantine, which has no USCL room join yet: offline only
-	return (SwitchCore::isSerial(serial) && !serial.startsWith("04")) || serial.startsWith("Wii-") || serial.startsWith("3DS-") || *presetFor(serial).bridge || rpcn_only.contains(serial);
+	return (SwitchCore::isSerial(serial) && !serial.startsWith("04")) || serial.startsWith("Wii-") || serial.startsWith("GameCube-") || serial.startsWith("3DS-") || *presetFor(serial).bridge || rpcn_only.contains(serial);
 }
 
 bool Online::steamRunning()
@@ -336,6 +467,17 @@ void Online::startSteam()
 
 QString Online::steamName() const
 {
+	return sanitizeName(steamAccount().first);
+}
+
+QString Online::steamId() const
+{
+	return steamAccount().second;
+}
+
+// the Steam account signed in last on this PC: {persona name, Steam ID}
+QPair<QString, QString> Online::steamAccount()
+{
 	QStringList candidates;
 #ifdef _WIN32
 	const QString steam = QSettings("HKEY_CURRENT_USER\\Software\\Valve\\Steam", QSettings::NativeFormat).value("SteamPath").toString();
@@ -351,12 +493,112 @@ QString Online::steamName() const
 		QFile f(path);
 		if (f.open(QIODevice::ReadOnly))
 		{
-			const QString persona = personaFromVdf(f.readAll());
+			QString id;
+			const QString persona = personaFromVdf(f.readAll(), &id);
 			if (!persona.isEmpty())
-				return sanitizeName(persona);
+				return {persona, id};
 		}
 	}
 	return {};
+}
+
+// ---- Steam profiles, shown inside USCL ----
+
+void Online::loadSteamProfile(const QString& id)
+{
+	static const QRegularExpression steam_id("^[0-9]{1,20}$");
+	if (!steam_id.match(id).hasMatch())
+		return;
+	const QVariantMap had = m_steam_profiles.value(id).toMap();
+	if (had["loading"].toBool() || (had.contains("fetched") && QDateTime::currentSecsSinceEpoch() - had["fetched"].toLongLong() < 300))
+		return;
+	QVariantMap loading = had;
+	loading["loading"] = true;
+	m_steam_profiles[id] = loading;
+	emit steamProfilesChanged();
+	// the public profile page as XML: no Web API key needed; private and friends-only profiles give the basics only
+	QNetworkRequest request(QUrl("https://steamcommunity.com/profiles/" + id + "/?xml=1"));
+	request.setHeader(QNetworkRequest::UserAgentHeader, "USCL");
+	request.setTransferTimeout(15000);
+	QNetworkReply* reply = m_net.get(request);
+	connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+		reply->deleteLater();
+		QVariantMap p = reply->error() == QNetworkReply::NoError ? readSteamProfileXml(reply->readAll()) : QVariantMap{};
+		if (p.isEmpty())
+			p["error"] = reply->error() == QNetworkReply::NoError ? tr("Steam didn't send this profile.") : tr("Couldn't reach Steam: %1").arg(reply->errorString());
+		p["fetched"] = QDateTime::currentSecsSinceEpoch();
+		m_steam_profiles[id] = p;
+		emit steamProfilesChanged();
+	});
+}
+
+QVariantMap Online::readSteamProfileXml(const QByteArray& xml)
+{
+	// <profile> fields (depth 2), <mostPlayedGames><mostPlayedGame>..., <groups><group><groupName> (when detailed)
+	const auto plain = [](QString html) {
+		static const QRegularExpression br("<br\\s*/?>", QRegularExpression::CaseInsensitiveOption), tag("<[^>]*>");
+		html.replace(br, "\n").remove(tag);
+		return html.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").trimmed();
+	};
+	QVariantMap p;
+	QVariantList games, groups;
+	QVariantMap game;
+	QXmlStreamReader r(xml);
+	int depth = 0;
+	bool in_game = false;
+	while (!r.atEnd())
+	{
+		r.readNext();
+		if (r.isEndElement())
+		{
+			if (r.name() == u"mostPlayedGame") { in_game = false; if (!game.isEmpty()) games << game; game.clear(); }
+			depth--;
+			continue;
+		}
+		if (!r.isStartElement())
+			continue;
+		depth++;
+		const QString name = r.name().toString();
+		if (depth == 1 && name != "profile")
+			return {};
+		if (name == "mostPlayedGame") { in_game = true; continue; }
+		if (in_game)
+		{
+			static const QHash<QString, QString> keys{{"gameName", "name"}, {"gameIcon", "icon"}, {"gameLogo", "logo"}, {"gameLink", "link"},
+			                                          {"hoursPlayed", "hours2wk"}, {"hoursOnRecord", "hoursTotal"}};
+			if (keys.contains(name)) game[keys[name]] = r.readElementText().trimmed();
+			else r.skipCurrentElement();
+			depth--;
+			continue;
+		}
+		if (name == "groupName")
+		{
+			groups << r.readElementText().trimmed();
+			depth--;
+			continue;
+		}
+		if (depth == 2)
+		{
+			static const QHash<QString, QString> keys{{"steamID", "name"}, {"onlineState", "online"}, {"stateMessage", "status"},
+			                                          {"privacyState", "privacy"}, {"avatarFull", "avatar"}, {"vacBanned", "vacBanned"},
+			                                          {"memberSince", "memberSince"}, {"location", "location"}, {"realname", "realName"},
+			                                          {"summary", "summary"}, {"headline", "headline"}};
+			if (keys.contains(name))
+			{
+				p[keys[name]] = plain(r.readElementText());
+				depth--;
+			}
+		}
+	}
+	if (r.hasError() && p.isEmpty())
+		return {};
+	if (!p.contains("name"))
+		return {};
+	p["status"] = p["status"].toString().replace('\n', ' ').simplified(); // "In-Game\nPortal 2" -> one line
+	p["vacBanned"] = p["vacBanned"].toString() == "1";
+	p["games"] = games;
+	p["groups"] = groups;
+	return p;
 }
 
 // ---- RPCS3 settings ----
@@ -447,6 +689,13 @@ bool Online::setup(const QString& name)
 
 // ---- sessions ----
 
+QStringList Online::bridgeSession(const QString& line)
+{
+	static const QRegularExpression re(R"(^uscl-bridge: session (\d+)(?: code [A-Za-z0-9]+)? \((hosting|joined)\))");
+	const auto match = re.match(line);
+	return match.hasMatch() ? QStringList{match.captured(1), match.captured(2)} : QStringList();
+}
+
 void Online::setState(const QString& state, const QString& message)
 {
 	m_state = state;
@@ -487,11 +736,10 @@ bool Online::start(service s, const QString& tool, const QStringList& args, cons
 					emit notice(tr("%1 tried to save impossible stats. They were refused.").arg(m.captured(1)));
 				if (s != bridge)
 					continue;
-				static const QRegularExpression re(R"(session (\d+) \((hosting|joined)\))");
-				if (const auto m = re.match(line); m.hasMatch())
+				if (const auto session = bridgeSession(line); !session.isEmpty())
 				{
-					m_session = m.captured(1);
-					m_state = m.captured(2);
+					m_session = session[0];
+					m_state = session[1];
 					m_message.clear();
 					emit stateChanged();
 				}
@@ -572,11 +820,13 @@ void Online::host(const QString& serial, const QString& title, const QString& pa
 		QFile::remove(data + "/kicks.txt");
 		env.insert("USCL_BANS", data + "/bans.txt");
 		env.insert("USCL_KICKS", data + "/kicks.txt");
-		env.insert("USCL_GAME", serial);
+		// "<serial> <build> <label>": members check they have the same update and DLC (SwitchContent)
+		const SwitchContent::Installed content = SwitchContent::installed(path, serial);
+		env.insert("USCL_GAME", content.build.isEmpty() ? serial : serial + " " + content.build + " " + SwitchContent::label(content));
 		start(bridge, toolPath("uscl-bridge"), {"host", "switch"}, QCoreApplication::applicationDirPath(), env);
 		return;
 	}
-	if (console == "Wii")
+	if (console == "Wii" || console == "GameCube")
 	{
 		// Dolphin NetPlay: the host's Dolphin is the server (UDP 2626), started with the game once the session is up;
 		// the bridge carries it to everyone (preset "dolphin", uscl-dolphin/)
@@ -662,7 +912,12 @@ void Online::host(const QString& serial, const QString& title, const QString& pa
 		QDir().mkpath(data + "/shadnet");
 		if (QFile cfg(data + "/shadnet/shadnet.cfg"); !cfg.exists() && cfg.open(QIODevice::WriteOnly))
 			cfg.write("[General]\nHost=127.0.0.1\nUnsecuredPort=31513\nWebApiPort=31515\nAdminApiEnabled=false\n");
-		if (!start(shadnet, toolPath("shadnet"), {}, data + "/shadnet", rpcn_env))
+#ifdef _WIN32
+		const QString shadnet_exe = toolPath("shadNet/shadnet");   // own folder: its Qt DLLs (see Launcher::ownDolphin)
+#else
+		const QString shadnet_exe = toolPath("shadnet");
+#endif
+		if (!start(shadnet, shadnet_exe, {}, data + "/shadnet", rpcn_env))
 			return;
 	}
 	if (p.demonware)

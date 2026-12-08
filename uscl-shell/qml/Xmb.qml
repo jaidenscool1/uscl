@@ -10,7 +10,7 @@ Item {
     signal sound(string name)
     signal showOptions(var entry)
 
-    readonly property var items: cats.length ? cats[cat].items : []
+    readonly property var items: cats.length && cats[cat] ? cats[cat].items : []
     readonly property int item: Math.min(itemIndex[cat] || 0, Math.max(0, items.length - 1))
     readonly property var current: items[item]
 
@@ -19,17 +19,19 @@ Item {
     readonly property int catTop: 190
     readonly property int catW: 200
     readonly property int colX: 200          // item column left (COL_X - PAD)
+    readonly property int friendCardWidth: 760 // the focused friend's card, about as long as the PS3's
     readonly property int focTop: 185        // focused row
     readonly property int rowH: 120
     readonly property int focH: 405
 
     function setItem(i) {
         var a = itemIndex.slice()
-        a[cat] = i
+        a[cat] = Math.max(0, Math.min(i, items.length - 1))
         itemIndex = a
     }
 
     function input(b) {
+        if (b === "info" && current && current.info) { sound("select"); current.info(); return }
         if (b === "left" && cat > 0) { cat--; sound("category") }
         else if (b === "right" && cat < cats.length - 1) { cat++; sound("category") }
         else if (b === "up" && item > 0) { setItem(item - 1); sound("cursor") }
@@ -43,6 +45,7 @@ Item {
         else if (b === "options" && current && current.options) { sound("select"); showOptions(current) }
     }
 
+    onItemsChanged: setItem(itemIndex[cat] || 0)
     onCatChanged: { colShow.restart(); previewShow.restart() }
     onItemChanged: previewShow.restart()
 
@@ -60,8 +63,12 @@ Item {
             visible: x > -xmb.catW && x < xmb.width
             Behavior on x { NumberAnimation { duration: 260; easing.type: Easing.OutSine } }
 
+            MouseArea {
+                anchors.fill: parent; enabled: xmb.visible && xmb.opacity > 0
+                onClicked: { if (xmb.cat !== index) { xmb.cat = index; xmb.sound("category") } }
+            }
             Image {
-                source: c.modelData.icon
+                source: xmb.visible ? (c.modelData.icon || "") : ""
                 width: c.sel ? 150 : 100; height: width
                 x: (200 - width) / 2; y: c.sel ? 15 : 40
                 opacity: c.sel ? 1 : 0.63
@@ -100,7 +107,7 @@ Item {
             visible: xmb.items.length > 0
             SequentialAnimation on opacity {
                 loops: Animation.Infinite
-                running: halo.Window.active // a running animation redraws the window every frame, also behind a game
+                running: xmb.visible && xmb.opacity > 0 && halo.Window.active // a running animation redraws the window every frame, also behind a game
                 NumberAnimation { from: 0.11; to: 0.31; duration: 1700; easing.type: Easing.InOutSine }
                 NumberAnimation { to: 0.11; duration: 1700; easing.type: Easing.InOutSine }
             }
@@ -128,10 +135,23 @@ Item {
                 opacity: modelData.disabled ? 0.45 : modelData.dim ? 0.6 : 1
                 Behavior on y { NumberAnimation { duration: 200; easing.type: Easing.OutSine } }
 
+                MouseArea {
+                    objectName: "xmbEntryMouse" + index
+                    x: 0; y: row.sel ? 235 : 0; width: parent.width; height: row.sel ? 150 : xmb.rowH
+                    enabled: xmb.visible && xmb.opacity > 0
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: function(mouse) {
+                        var wasSelected = row.sel
+                        xmb.setItem(index)
+                        if (mouse.button === Qt.RightButton) xmb.input("options")
+                        else if (wasSelected) xmb.input("accept")
+                        else xmb.sound("cursor")
+                    }
+                }
                 Rectangle {
                     visible: row.fr && row.sel
                     x: icon.x - 4; y: icon.y + 8
-                    width: 1320; height: icon.height - 16
+                    width: xmb.friendCardWidth; height: icon.height - 16
                     radius: 14
                     gradient: Gradient {
                         orientation: Gradient.Vertical
@@ -161,7 +181,7 @@ Item {
                     width: row.wide ? h * 1.82 : h; height: h
                     x: 220 - width / 2
                     y: row.sel ? 235 : 10
-                    source: row.modelData.icon || ""
+                    source: xmb.visible && row.visible ? (row.modelData.icon || "") : ""
                     fillMode: Image.PreserveAspectFit
                     opacity: row.sel || row.fr ? 1 : 0.71
                     asynchronous: true; mipmap: true
@@ -173,13 +193,13 @@ Item {
                        : row.sel ? (row.wide ? 220 + icon.width / 2 + 40 : 325) : (row.wide ? 220 + icon.width / 2 + 40 : 310)
                     y: row.fr ? icon.y + icon.height / 2 - (row.sel ? 44 : 38) : row.sel ? 262 : 10
                     height: row.fr ? 50 : row.sel ? 56 : 100
-                    width: 1200
+                    width: Math.max(0, (row.fr ? icon.x - 4 + xmb.friendCardWidth - 110 : row.width - 90) - x)
                     verticalAlignment: Text.AlignVCenter
                     text: row.modelData.title
-                    color: row.sel || row.fr ? "white" : "#b4ffffff"
+                    color: row.sel || row.fr ? "white" : "#e6ffffff"   // bright: the silk wave passes behind the list
                     font.pixelSize: row.fr ? (row.sel ? 38 : 32) : row.sel ? 40 : 29
                     elide: Text.ElideRight
-                    style: Text.Raised; styleColor: row.sel ? "#90000000" : "#70000000"
+                    style: Text.Outline; styleColor: "#50000000"   // a soft edge keeps it readable over the bright silk wave
                 }
                 // the PS3's status icon before the name: red circle with a cross offline, blue online, amber away
                 Rectangle {
@@ -200,17 +220,26 @@ Item {
                     color: "#d8f0a020"
                     Text { id: badgeText; anchors.centerIn: parent; text: row.modelData.badge || ""; color: "black"; font.pixelSize: 21; font.bold: true }
                 }
+                // a game's USCL ticker, after the title (and its tag): how well it plays online
+                Ticker {
+                    visible: !!row.modelData.ticker
+                    x: titleText.x + Math.min(titleText.implicitWidth, titleText.width) + 18 + (row.modelData.badge ? badgeText.implicitWidth + 36 : 0)
+                    y: row.sel ? 270 : 38
+                    text: row.modelData.ticker || ""
+                    level: row.modelData.tickerLevel || ""
+                    dim: !row.sel
+                }
                 Text {
                     visible: (row.sel || row.fr) && !!row.modelData.desc
                     x: row.fr ? titleText.x + 2 : row.wide ? 220 + icon.width / 2 + 42 : 327
                     y: row.fr ? titleText.y + titleText.height - 6 : 322
-                    height: row.fr ? 34 : 40; width: row.fr ? 880 : 1200
+                    height: row.fr ? 34 : 40; width: Math.max(0, (row.fr ? icon.x - 4 + xmb.friendCardWidth - 30 : row.width - 90) - x)
                     font.pixelSize: row.fr ? (row.sel ? 25 : 22) : 25
                     verticalAlignment: Text.AlignVCenter
                     text: row.modelData.desc || ""
                     color: "#d8ffffff"
                     elide: Text.ElideRight
-                    style: Text.Raised; styleColor: "#70000000"
+                    style: Text.Outline; styleColor: "#50000000"
                 }
             }
         }
@@ -230,7 +259,7 @@ Item {
                 required property var modelData
                 height: 50; spacing: 16
                 Image { y: 7; width: 36; height: 36; source: xmb.current ? xmb.current.icon : ""; opacity: 0.56; mipmap: true; fillMode: Image.PreserveAspectFit }
-                Text { height: 50; verticalAlignment: Text.AlignVCenter; text: parent.modelData; color: "#b0ffffff"; font.pixelSize: 25; style: Text.Raised; styleColor: "#60000000" }
+                Text { height: 50; verticalAlignment: Text.AlignVCenter; text: parent.modelData; color: "#b0ffffff"; font.pixelSize: 25; style: Text.Outline; styleColor: "#50000000" }
             }
         }
         SequentialAnimation {

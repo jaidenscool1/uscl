@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QObject>
+#include <QNetworkAccessManager>
 #include <QProcess>
+#include <QTimer>
 #include <QVariantList>
 
 #include <array>
@@ -20,6 +22,10 @@ class Online : public QObject
 	Q_PROPERTY(QString friendsError READ friendsError NOTIFY friendsChanged)
 	Q_PROPERTY(QVariantList tests READ tests NOTIFY testsChanged)
 	Q_PROPERTY(QString steamName READ steamName CONSTANT)
+	Q_PROPERTY(QString steamId READ steamId CONSTANT)
+	// Steam profiles loaded by loadSteamProfile: id -> {name, online, status, avatar, memberSince, location, realName, summary,
+	// privacy, vacBanned, games: [{name, icon, logo, link, hours2wk, hoursTotal}], groups, loading, error}
+	Q_PROPERTY(QVariantMap steamProfiles READ steamProfiles NOTIFY steamProfilesChanged)
 	// everyone in the session: [{id (Steam ID), name, me}]
 	Q_PROPERTY(QVariantList players READ players NOTIFY stateChanged)
 	// joined: the host's game, "<serial> <gameHash>" (empty: the host didn't say)
@@ -40,6 +46,11 @@ public:
 	QString friendsError() const { return m_friends_error; }
 	QVariantList tests() const { return m_tests; }
 	QString steamName() const;
+	QString steamId() const;
+	QVariantMap steamProfiles() const { return m_steam_profiles; }
+	// fetches a Steam profile (Steam Community, no key needed) into steamProfiles; again after 5 minutes
+	Q_INVOKABLE void loadSteamProfile(const QString& id);
+	static QVariantMap readSteamProfileXml(const QByteArray& xml);
 	QVariantList players() const { return m_players; }
 	QString hostGame() const { return m_host_game; }
 	QVariantList bans() const;
@@ -53,6 +64,13 @@ public:
 	Q_INVOKABLE void join(const QString& session);
 	Q_INVOKABLE void stop();
 	Q_INVOKABLE void refreshFriends();
+	// Keeps this player's USCL profile (Profile::presenceFile) on Steam for friends while USCL runs: `uscl-bridge
+	// presence`, started again when Steam comes back
+	Q_INVOKABLE void startPresence();
+	// Steam's profile page for a friend (or this player, with no id), in the Steam client
+	Q_INVOKABLE static void openSteamProfile(const QString& id);
+	// a friend's USCL profile from their Rich Presence keys; the last one seen is kept for when they're offline
+	static QVariantMap friendProfile(const QString& id, const QVariantMap& keys, const QString& cacheDir);
 	Q_INVOKABLE void testConnection(const QString& console = "PS3");
 	// Starts Steam in the tray (-silent: no window) when it isn't running, so sessions and friends work without
 	// the Steam window popping up over the home screen
@@ -60,15 +78,22 @@ public:
 	Q_INVOKABLE static bool steamRunning();
 	// games that go online by themselves when started, like on a PS3 (each in the player's own session)
 	Q_INVOKABLE static bool supports(const QString& serial);
+	// How well a game plays online through USCL, for the ticker next to it: {level, label, detail}. level is
+	// "online" (✅ in GAMES.md), "beta" (🧪, or a route that should work but wasn't tested with this game), "soon"
+	// (🚧 / 📋) or "offline". Read from GAMES.md, built into the app, so the tracker is the one place to change.
+	Q_INVOKABLE static QVariantMap capability(const QString& serial);
+	static QVariantMap capability(const QString& serial, const QString& tracker);
 	// host: take a player out of this session (kick) or out of every session this PC hosts (ban); bans are
 	// keyed by Steam ID, so a new name doesn't get around them. The bridge applies both within 2 seconds.
 	Q_INVOKABLE void kick(const QString& id, const QString& name);
 	Q_INVOKABLE void ban(const QString& id, const QString& name);
 	Q_INVOKABLE void unban(const QString& id);
 
+	static QStringList bridgeSession(const QString& line);
+
 	// Exposed for the self-test
 	static QString sanitizeName(const QString& persona);
-	static QString personaFromVdf(const QByteArray& vdf);
+	static QString personaFromVdf(const QByteArray& vdf, QString* steamId = nullptr);
 	static QString setYamlValue(const QString& yml, const QString& section, const QString& key, const QString& value);
 	static QString yamlValue(const QString& yml, const QString& section, const QString& key);
 	// Sets up shadPS4's portable folder (it uses ./user when that exists) for a PS4 game: settings and the USCL
@@ -80,6 +105,7 @@ signals:
 	void friendsChanged();
 	void testsChanged();
 	void bansChanged();
+	void steamProfilesChanged();
 	// something the host should see now, e.g. a player removed by the anticheat
 	void notice(const QString& text);
 
@@ -89,6 +115,7 @@ private:
 	void setState(const QString& state, const QString& message = {});
 	void setTest(int i, const QString& result, const QString& detail);
 	static QString toolPath(const QString& name);
+	static QPair<QString, QString> steamAccount();
 	static QString dataDir();
 	static QString templateDir();
 	static QString rpcs3File(const QString& name);
@@ -98,6 +125,10 @@ private:
 	QString m_state = "off", m_session, m_game, m_message, m_host_game;
 	QVariantList m_players;
 	QProcess m_friends_proc;
+	QProcess m_presence;
+	QNetworkAccessManager m_net;
+	QVariantMap m_steam_profiles;
+	QTimer m_presence_retry;
 	QVariantList m_friends;
 	QString m_friends_error;
 	QVariantList m_tests;
