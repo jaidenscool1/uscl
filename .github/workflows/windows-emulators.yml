@@ -36,7 +36,7 @@ jobs:
           - {emu: dolphin,   runner: windows-2025-vs2026}   # 2609a needs VS 2026 (Source/PCH/pch.h)
           - {emu: azahar,    runner: windows-2025}
           - {emu: eden,      runner: windows-2025}
-          - {emu: eglantine, runner: windows-2025}
+          - {emu: eglantine, runner: windows-2022}        # VS 2026's MSVC 19.52 fails vk_rasterizer.cpp (C2039 ShaderHashes in PrepareDraw's lambda)
           - {emu: melonds,   runner: windows-2025-vs2026}
     name: ${{ matrix.emu }}
     runs-on: ${{ matrix.runner }}

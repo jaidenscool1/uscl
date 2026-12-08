@@ -47,7 +47,7 @@ Qt stylesheets are scoped to loading/progress widgets; no application-wide style
 
 Patches are generated with `git format-patch` against the documented pinned bases and existing patch series.
 The complete RPCS3 series is regenerated against `eee3f0f`, as required by `AGENTS.md`. The new patches are
-RPCS3 0014, Eden 0013, Eglantine 0009 and Azahar 0005. Existing Windows cache keys include patch contents;
+RPCS3 0014, Eden 0013, Eglantine 0014 and Azahar 0005. Existing Windows cache keys include patch contents;
 Linux packaging consumes local builds, so rebuild those cores before creating an AppImage.
 
 ## Verification
